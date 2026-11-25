@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import prisma from '@/lib/prisma';
+import { and } from '@prisma/orm-postgres/orm-client';
+import { db, safeRead } from '@/lib/prisma';
 import { getServerAuthSession } from '@/lib/serverAuth';
 
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024;
@@ -59,13 +60,18 @@ export async function POST(request: Request) {
     }
 
     try {
-        const entry = await prisma.diaryEntry.findFirst({ where: { id: entryId, userId: session.userId }, select: { id: true } });
+        const entry = await safeRead(
+            async () => db.orm.public.DiaryEntry
+                .where((diaryEntry) => and(diaryEntry.id.eq(entryId), diaryEntry.userId.eq(session.userId)))
+                .select('id')
+                .first(),
+            null,
+        );
         if (!entry) return NextResponse.json({ error: 'Entry not found.' }, { status: 404 });
         const fileUrl = await uploadToCloudinary(file);
-        const attachment = await prisma.diaryAttachment.create({
-            data: { entryId, fileUrl, fileType: file.type, fileName: file.name.slice(0, 255), fileSize: file.size },
-            select: { id: true, fileUrl: true, fileType: true, fileName: true },
-        });
+        const attachment = await db.orm.public.DiaryAttachment
+            .select('id', 'fileUrl', 'fileType', 'fileName')
+            .create({ entryId, fileUrl, fileType: file.type, fileName: file.name.slice(0, 255), fileSize: file.size });
         return NextResponse.json({ attachment }, { status: 201 });
     } catch (error) {
         return NextResponse.json({ error: error instanceof Error ? error.message : 'Unable to upload this image.' }, { status: 500 });
@@ -79,9 +85,15 @@ export async function DELETE(request: Request) {
     if (!id) return NextResponse.json({ error: 'An attachment ID is required.' }, { status: 400 });
 
     try {
-        const attachment = await prisma.diaryAttachment.findFirst({ where: { id, entry: { userId: session.userId } }, select: { id: true } });
+        const attachment = await db.orm.public.DiaryAttachment
+            .where((diaryAttachment) => and(
+                diaryAttachment.id.eq(id),
+                diaryAttachment.entry.some((entry) => entry.userId.eq(session.userId)),
+            ))
+            .select('id')
+            .first();
         if (!attachment) return NextResponse.json({ error: 'Attachment not found.' }, { status: 404 });
-        await prisma.diaryAttachment.delete({ where: { id: attachment.id } });
+        await db.orm.public.DiaryAttachment.where({ id: attachment.id }).delete();
         return NextResponse.json({ id });
     } catch {
         return NextResponse.json({ error: 'Unable to remove this image.' }, { status: 500 });

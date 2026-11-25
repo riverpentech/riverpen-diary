@@ -1,0 +1,88 @@
+// use prisma-8
+// This is your Prisma contract file, defining models.
+
+model DiaryEntry {
+  id              String   @id @onCreate(cuid(2))
+  userId          String   @map("user_id")
+  title           String?
+  content         Text?
+  contentText     Text?    @map("content_text")
+  mood            String?
+  weather         String?
+  location        String?
+  entryDate       DateTime @default(now()) @map("entry_date")
+  hasVoice        Boolean  @default(false) @map("has_voice")
+  isArchived      Boolean  @default(false) @map("is_archived")
+  isFavorite      Boolean  @default(false) @map("is_favorite")
+  language        String?  @default("en")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @onCreate(now()) @onUpdate(now()) @map("updated_at")
+
+  // relations
+  attachments     DiaryAttachment[]
+  voiceRecordings VoiceRecording[]
+  tags            DiaryEntryTag[]
+
+  @@index([userId])
+  @@index([entryDate])
+  @@map("diary_entries")
+}
+
+model DiaryAttachment {
+  id        String   @id @onCreate(cuid(2))
+  entryId   String   @map("entry_id")
+  entry     DiaryEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  fileUrl   String   @map("file_url")
+  fileType  String   @map("file_type")
+  fileName  String?  @map("file_name")
+  fileSize  Int?    @map("file_size")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([entryId])
+  @@map("diary_attachments")
+}
+
+model DiaryTag {
+  id        String   @id @onCreate(cuid(2))
+  name      String
+  userId    String   @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([name, userId])
+  @@index([userId])
+  @@map("diary_tags")
+}
+
+model DiaryEntryTag {
+  entryId String @map("A")
+  tagId   String @map("B")
+  entry   DiaryEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  tag     DiaryTag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([entryId, tagId])
+  @@map("_DiaryEntryToDiaryTag")
+}
+
+model VoiceRecording {
+  id               String   @id @onCreate(cuid(2))
+  entryId          String   @map("entry_id")
+  entry            DiaryEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  audioUrl         String   @map("audio_url")
+  durationSeconds  Float?  @map("duration_seconds")
+  transcript       Text?
+  detectedLanguage String? @map("detected_language")
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@index([entryId])
+  @@map("voice_recordings")
+}
+
+model WritingPrompt {
+  id          String   @id @onCreate(cuid(2))
+  prompt      Text
+  category    String?
+  createdDate DateTime @default(now()) @map("created_date")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@map("writing_prompts")
+}

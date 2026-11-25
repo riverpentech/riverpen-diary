@@ -1,4 +1,5 @@
-import type { Prisma } from '@prisma/client';
+import { and } from '@prisma/orm-postgres/orm-client';
+import { db } from '@/lib/prisma';
 
 export type DiaryTab = 'all' | 'pinned' | 'archived';
 
@@ -10,30 +11,29 @@ export interface DiaryFilters {
 
 export const DIARY_PAGE_SIZE = 20;
 
-export function buildDiaryWhere(userId: string, filters: DiaryFilters): Prisma.DiaryEntryWhereInput {
-    const where: Prisma.DiaryEntryWhereInput = { userId };
-
-    if (filters.tab === 'archived') {
-        where.isArchived = true;
-    } else {
-        where.isArchived = false;
-        if (filters.tab === 'pinned') where.isFavorite = true;
-    }
-
-    if (filters.mood) where.mood = filters.mood;
-    if (filters.tag) where.tags = { some: { userId, name: filters.tag } };
-
-    return where;
+export function buildDiaryQuery(userId: string, filters: DiaryFilters) {
+    return db.orm.public.DiaryEntry.where((entry) => and(
+        entry.userId.eq(userId),
+        entry.isArchived.eq(filters.tab === 'archived'),
+        ...(filters.tab === 'pinned' ? [entry.isFavorite.eq(true)] : []),
+        ...(filters.mood ? [entry.mood.eq(filters.mood)] : []),
+        ...(filters.tag
+            ? [entry.tags.some((tagLink) => tagLink.tag.some((tag) => tag.name.eq(filters.tag!)))]
+            : []),
+    ));
 }
 
-export function buildDiaryListQuery(userId: string, filters: DiaryFilters, cursor?: string | null) {
-    const query = {
-        where: buildDiaryWhere(userId, filters),
-        orderBy: [{ entryDate: 'desc' as const }, { id: 'desc' as const }],
-        take: DIARY_PAGE_SIZE + 1,
-    };
+export function buildDiaryListQuery(
+    userId: string,
+    filters: DiaryFilters,
+    cursor?: { id: string; entryDate: Date },
+) {
+    const query = buildDiaryQuery(userId, filters)
+        .orderBy((entry) => entry.entryDate.desc())
+        .orderBy((entry) => entry.id.desc())
+        .limit(DIARY_PAGE_SIZE + 1);
 
-    return cursor ? { ...query, cursor: { id: cursor }, skip: 1 } : query;
+    return cursor ? query.cursor({ entryDate: cursor.entryDate, id: cursor.id }) : query;
 }
 
 export function isValidDiaryCursor(cursor: unknown): cursor is string {
@@ -66,8 +66,4 @@ export function parseDiaryTags(value: unknown): { tags: string[]; error?: string
     }
 
     return { tags };
-}
-
-export function buildEntryUpdateWhere(userId: string, entryId: string): Prisma.DiaryEntryWhereUniqueInput {
-    return { id: entryId, userId };
 }

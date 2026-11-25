@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server';
-import prisma from '@/lib/prisma';
+import { and } from '@prisma/orm-postgres/orm-client';
+import { db, safeRead } from '@/lib/prisma';
 import { getServerAuthSession } from '@/lib/serverAuth';
 import {
+    buildDiaryQuery,
     buildDiaryListQuery,
-    buildDiaryWhere,
-    buildEntryUpdateWhere,
     DIARY_PAGE_SIZE,
     isValidDiaryCursor,
     parseDiaryTags,
@@ -52,62 +52,62 @@ async function getDiaryEntries(userId: string, searchParams: URLSearchParams) {
     }
 
     const filters = { tab: tabValue as DiaryTab, ...(mood ? { mood } : {}), ...(tag ? { tag } : {}) };
-    const where = buildDiaryWhere(userId, filters);
 
     try {
+        let cursorEntry: { id: string; entryDate: Date } | null = null;
         if (cursor) {
-            const cursorEntry = await prisma.diaryEntry.findFirst({
-                where: { ...where, id: cursor },
-                select: { id: true },
-            });
+            cursorEntry = await safeRead(
+                async () => buildDiaryQuery(userId, filters)
+                    .where((entry) => entry.id.eq(cursor))
+                    .select('id', 'entryDate')
+                    .first(),
+                null,
+            );
             if (!cursorEntry) return NextResponse.json({ error: 'Invalid diary cursor.' }, { status: 400 });
         }
 
+        const query = buildDiaryListQuery(userId, filters, cursorEntry ?? undefined);
         const [rows, total, knownTags] = await Promise.all([
-            prisma.diaryEntry.findMany({
-                ...buildDiaryListQuery(userId, filters, cursor),
-                select: {
-                    id: true,
-                    title: true,
-                    content: true,
-                    contentText: true,
-                    mood: true,
-                    entryDate: true,
-                    hasVoice: true,
-                    isArchived: true,
-                    isFavorite: true,
-                    tags: {
-                        where: { userId },
-                        select: { name: true },
-                    },
-                    attachments: { select: { id: true } },
-                },
-            }),
-            prisma.diaryEntry.count({ where }),
-            prisma.diaryTag.findMany({
-                where: { userId },
-                orderBy: { createdAt: 'desc' },
-                take: 50,
-                select: { name: true },
-            }),
+            query
+                .select(
+                    'id',
+                    'title',
+                    'content',
+                    'contentText',
+                    'mood',
+                    'entryDate',
+                    'hasVoice',
+                    'isArchived',
+                    'isFavorite',
+                )
+                .include('tags', (tagLink) => tagLink.include('tag', (diaryTag) => diaryTag.select('name')))
+                .include('attachments', (attachment) => attachment.select('id'))
+                .all(),
+            buildDiaryQuery(userId, filters).aggregate((aggregate) => ({ total: aggregate.count() })),
+            db.orm.public.DiaryTag.where({ userId })
+                .select('name')
+                .orderBy((diaryTag) => diaryTag.createdAt.desc())
+                .limit(50)
+                .all(),
         ]);
 
         const hasMore = rows.length > DIARY_PAGE_SIZE;
         const page = rows.slice(0, DIARY_PAGE_SIZE);
         const items = page.map(({ tags, attachments, ...entry }) => ({
             ...entry,
-            tags: tags.map(({ name }) => name),
+            tags: tags.flatMap(({ tag }) => tag ? [tag.name] : []),
             hasPhotos: attachments.length > 0,
         }));
 
         return NextResponse.json({
             items,
-            total,
+            total: total.total,
             hasMore,
             nextCursor: hasMore ? page.at(-1)?.id || null : null,
             knownTags: knownTags.map(({ name }) => name),
         }, { headers: { 'Cache-Control': 'no-store' } });
-    } catch {
+    } catch (error) {
+        console.error('Failed to load filtered diary entries.', error);
         return NextResponse.json({ error: 'Unable to load diary entries.' }, { status: 500 });
     }
 }
@@ -126,17 +126,20 @@ export async function GET(request: Request) {
             return NextResponse.json({ error: 'Invalid export date range.' }, { status: 400 });
         }
         try {
-            const entries = await prisma.diaryEntry.findMany({
-                where: {
-                    userId: session.userId,
-                    ...(from && to ? { entryDate: { gte: from, lte: to } } : {}),
-                },
-                orderBy: { entryDate: 'asc' },
-                take: 500,
-                include: { tags: { select: { name: true } } },
-            });
+            const entries = await db.orm.public.DiaryEntry
+                .where((entry) => and(
+                    entry.userId.eq(session.userId),
+                    ...(from && to ? [entry.entryDate.gte(from), entry.entryDate.lte(to)] : []),
+                ))
+                .orderBy((entry) => entry.entryDate.asc())
+                .limit(500)
+                .include('tags', (tagLink) => tagLink.include('tag', (diaryTag) => diaryTag.select('name')))
+                .all();
             return NextResponse.json({
-                entries: entries.map(({ tags, ...entry }) => ({ ...entry, tags: tags.map((tag) => tag.name) })),
+                entries: entries.map(({ tags, ...entry }) => ({
+                    ...entry,
+                    tags: tags.flatMap(({ tag }) => tag ? [tag.name] : []),
+                })),
             }, { headers: { 'Cache-Control': 'no-store' } });
         } catch (error) {
             console.error('Failed to export diary entries.', error);
@@ -145,23 +148,29 @@ export async function GET(request: Request) {
     }
     if (searchParams.get('view') === 'insights') {
         try {
-            const entries = await prisma.diaryEntry.findMany({
-                where: { userId: session.userId },
-                orderBy: { entryDate: 'asc' },
-                take: 500,
-                select: { entryDate: true, mood: true, hasVoice: true, tags: { select: { name: true } } },
-            });
-            const total = await prisma.diaryEntry.count({ where: { userId: session.userId } });
+            const [entries, total] = await Promise.all([
+                db.orm.public.DiaryEntry
+                    .where({ userId: session.userId })
+                    .select('entryDate', 'mood', 'hasVoice')
+                    .orderBy((entry) => entry.entryDate.asc())
+                    .limit(500)
+                    .include('tags', (tagLink) => tagLink.include('tag', (diaryTag) => diaryTag.select('name')))
+                    .all(),
+                db.orm.public.DiaryEntry
+                    .where({ userId: session.userId })
+                    .aggregate((aggregate) => ({ total: aggregate.count() })),
+            ]);
             return NextResponse.json({
                 entries: entries.map((entry) => ({
                     entryDate: entry.entryDate,
                     mood: entry.mood,
                     hasVoice: entry.hasVoice,
-                    tags: entry.tags.map((tag) => tag.name),
+                    tags: entry.tags.flatMap(({ tag }) => tag ? [tag.name] : []),
                 })),
-                total,
+                total: total.total,
             }, { headers: { 'Cache-Control': 'no-store' } });
-        } catch {
+        } catch (error) {
+            console.error('Failed to load diary insights.', error);
             return NextResponse.json({ error: 'Unable to load diary insights.' }, { status: 500 });
         }
 
@@ -185,45 +194,51 @@ export async function GET(request: Request) {
 
     try {
         const [recentEntries, monthEntries, todayCount, voiceEntries] = await Promise.all([
-            prisma.diaryEntry.findMany({
-                where: { userId: session.userId, isArchived: false },
-                orderBy: { entryDate: 'desc' },
-                take: 4,
-                select: { id: true, title: true, content: true, contentText: true, mood: true, entryDate: true },
-            }),
-            prisma.diaryEntry.findMany({
-                where: { userId: session.userId, isArchived: false, entryDate: monthRange },
-                select: { id: true, title: true, content: true, contentText: true, mood: true, entryDate: true },
-            }),
-            prisma.diaryEntry.count({
-                where: { userId: session.userId, isArchived: false, entryDate: todayRange },
-            }),
-            prisma.diaryEntry.findMany({
-                where: { userId: session.userId, isArchived: false, hasVoice: true },
-                orderBy: { entryDate: 'desc' },
-                take: 3,
-                select: {
-                    id: true,
-                    title: true,
-                    content: true,
-                    contentText: true,
-                    mood: true,
-                    entryDate: true,
-                    language: true,
-                    voiceRecordings: {
-                        orderBy: { createdAt: 'desc' },
-                        take: 1,
-                        select: { durationSeconds: true, detectedLanguage: true },
-                    },
-                },
-            }),
+            db.orm.public.DiaryEntry
+                .where((entry) => and(entry.userId.eq(session.userId), entry.isArchived.eq(false)))
+                .select('id', 'title', 'content', 'contentText', 'mood', 'entryDate')
+                .orderBy((entry) => entry.entryDate.desc())
+                .limit(4)
+                .all(),
+            db.orm.public.DiaryEntry
+                .where((entry) => and(
+                    entry.userId.eq(session.userId),
+                    entry.isArchived.eq(false),
+                    entry.entryDate.gte(monthRange.gte),
+                    entry.entryDate.lt(monthRange.lt),
+                ))
+                .select('id', 'title', 'content', 'contentText', 'mood', 'entryDate')
+                .all(),
+            db.orm.public.DiaryEntry
+                .where((entry) => and(
+                    entry.userId.eq(session.userId),
+                    entry.isArchived.eq(false),
+                    entry.entryDate.gte(todayRange.gte),
+                    entry.entryDate.lt(todayRange.lt),
+                ))
+                .aggregate((aggregate) => ({ total: aggregate.count() })),
+            db.orm.public.DiaryEntry
+                .where((entry) => and(
+                    entry.userId.eq(session.userId),
+                    entry.isArchived.eq(false),
+                    entry.hasVoice.eq(true),
+                ))
+                .select('id', 'title', 'content', 'contentText', 'mood', 'entryDate', 'language')
+                .orderBy((entry) => entry.entryDate.desc())
+                .limit(3)
+                .include('voiceRecordings', (recording) => recording
+                    .select('durationSeconds', 'detectedLanguage')
+                    .orderBy((voiceRecording) => voiceRecording.createdAt.desc())
+                    .limit(1))
+                .all(),
         ]);
 
         return NextResponse.json(
-            { recentEntries, monthEntries, hasEntryToday: todayCount > 0, voiceEntries },
+            { recentEntries, monthEntries, hasEntryToday: todayCount.total > 0, voiceEntries },
             { headers: { 'Cache-Control': 'no-store' } },
         );
-    } catch {
+    } catch (error) {
+        console.error('Failed to load dashboard diary entries.', error);
         return NextResponse.json({ error: 'Unable to load diary entries.' }, { status: 500 });
     }
 }
@@ -232,7 +247,7 @@ export async function DELETE(request: Request) {
     const session = await getServerAuthSession(request.headers);
     if (session.status !== 'authenticated') return authFailureResponse(session.status);
     try {
-        await prisma.diaryEntry.deleteMany({ where: { userId: session.userId } });
+        await db.orm.public.DiaryEntry.where({ userId: session.userId }).deleteAll();
         return NextResponse.json({ ok: true });
     } catch (error) {
         console.error('Failed to delete diary data.', error);
@@ -298,27 +313,25 @@ export async function POST(request: Request) {
     try {
         // Keep this path free of an interactive transaction. Voice-created entries
         // now persist transcript text only; audio storage can be added later here.
-        const tags = await Promise.all(parsedTags.tags.map((name) => prisma.diaryTag.upsert({
-            where: { name_userId: { name, userId: session.userId } },
-            create: { name, userId: session.userId },
-            update: {},
-            select: { id: true },
-        })));
+        const tagRecords = await Promise.all(parsedTags.tags.map((name) => db.orm.public.DiaryTag
+            .where({ name, userId: session.userId })
+            .select('id')
+            .upsert({
+                create: { name, userId: session.userId },
+                update: {},
+            })));
 
-        const entry = await prisma.diaryEntry.create({
-            data: {
-                userId: session.userId,
-                title: title || null,
-                content: content || null,
-                contentText: contentText || null,
-                mood: mood || null,
-                location: location || null,
-                entryDate,
-                hasVoice: body.hasVoice === true,
-                language,
-                ...(tags.length ? { tags: { connect: tags } } : {}),
-            },
-            select: { id: true },
+        const entry = await db.orm.public.DiaryEntry.create({
+            userId: session.userId,
+            title: title || null,
+            content: content || null,
+            contentText: contentText || null,
+            mood: mood || null,
+            location: location || null,
+            entryDate,
+            hasVoice: body.hasVoice === true,
+            language,
+            tags: (tagLinks) => tagLinks.create(tagRecords.map((tag) => ({ tagId: tag.id }))),
         });
 
         return NextResponse.json({ id: entry.id }, { status: 201 });
@@ -363,12 +376,15 @@ export async function PATCH(request: Request) {
     };
 
     try {
-        const result = await prisma.diaryEntry.updateMany({
-            where: buildEntryUpdateWhere(session.userId, body.id),
-            data,
-        });
-        if (!result.count) return NextResponse.json({ error: 'Entry not found.' }, { status: 404 });
-        return NextResponse.json({ id: body.id, ...data });
+        const entry = await db.orm.public.DiaryEntry
+            .where((diaryEntry) => and(
+                diaryEntry.id.eq(body.id as string),
+                diaryEntry.userId.eq(session.userId),
+            ))
+            .select('id')
+            .update(data);
+        if (!entry) return NextResponse.json({ error: 'Entry not found.' }, { status: 404 });
+        return NextResponse.json({ id: entry.id, ...data });
     } catch {
         return NextResponse.json({ error: 'Unable to update this diary entry.' }, { status: 500 });
     }
