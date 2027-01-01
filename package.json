@@ -31,12 +31,13 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "^4",
-    "@types/node": "^20",
+    "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.4.5",
-    "prisma": "8.0.0-rc.34",
+    "prisma": "^8.0.2",
     "tailwindcss": "^4",
     "typescript": "^5"
   }
