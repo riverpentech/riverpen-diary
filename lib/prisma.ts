@@ -1,4 +1,5 @@
 import 'server-only';
+import { Pool } from 'pg';
 import postgres from '@prisma/orm-postgres/runtime';
 import { contractFromJson } from '@prisma/orm-postgres/static';
 import type { Contract } from '../prisma/contract';
@@ -12,7 +13,7 @@ const globalForDatabase = globalThis as typeof globalThis & {
 
 export const db = globalForDatabase.diaryDb ?? postgres({
     contract,
-    url: process.env.DATABASE_URL,
+    pg: new Pool({ connectionString: process.env.DATABASE_URL }),
 });
 
 if (process.env.NODE_ENV !== 'production') globalForDatabase.diaryDb = db;
